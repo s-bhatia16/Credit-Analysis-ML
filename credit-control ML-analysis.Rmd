@@ -1,0 +1,155 @@
+---
+title: "credit-control ML analysis"
+author: "Me"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(dplyr)
+library(slider)
+```
+
+## Objective
+
+This report extends a rule-based credit control framework into a binary classification ML model.
+
+**Goal:** predict whether an account will enter a STOP-worthy risk state within the next **K months** using account-level exposure dynamics and rolling cash-flow behavior.
+
+We produce:
+- a probability score `p_stop`
+- a decision label `STOP / WATCH / OK`
+- an exportable CSV file: `account_ml_decisions.csv`
+
+---
+
+```{r}
+df <- read.csv("python-data.csv", stringsAsFactors = FALSE)
+
+df$date <- as.Date(df$date, format = "%m/%d/%y")
+df$cr <- as.numeric(df$cr)
+df$dr <- as.numeric(df$dr)
+df$Difference <- as.numeric(df$Difference)
+```
+
+```{r}
+stop_threshold <- -50000
+K <- 3
+stop_prob  <- 0.70
+watch_prob <- 0.40
+
+
+ts_df <- df %>%
+  arrange(acno, date) %>%
+  group_by(acno, name) %>%
+  mutate(
+    exposure = cumsum(Difference),
+
+    roll3_net = slide_dbl(Difference, sum, .before = 2, .complete = TRUE),
+    roll6_net = slide_dbl(Difference, sum, .before = 5, .complete = TRUE),
+
+    diff_lag1 = lag(Difference, 1),
+
+    neg_rate6 = slide_dbl(Difference, ~mean(.x < 0), .before = 5, .complete = TRUE),
+    vol6      = slide_dbl(Difference, sd,           .before = 5, .complete = TRUE)
+  ) %>%
+  ungroup()
+
+```
+
+**STOP_in_next_K = 1** if the account’s exposure drops below **stop_threshold** at any point in the next **K** months (excluding the current month), else 0.
+
+```{r}
+ts_df <- ts_df %>%
+  arrange(acno, date) %>%
+  group_by(acno) %>%
+  mutate(
+    exposure_fwd = lead(exposure, 1),
+    min_future_exposure = slide_dbl(
+      exposure_fwd,
+      ~min(.x, na.rm = TRUE),
+      .before = 0,
+      .after = K-1,
+      .complete = TRUE
+    ),
+    STOP_in_next_K = as.integer(min_future_exposure < stop_threshold)
+  ) %>%
+  ungroup()
+```
+
+
+```{r}
+model_df <- ts_df %>%
+  select(
+    acno, name, date,
+    STOP_in_next_K,
+    exposure, roll3_net, roll6_net, diff_lag1, neg_rate6, vol6
+  ) %>%
+  filter(
+    is.finite(STOP_in_next_K),
+    is.finite(exposure),
+    is.finite(roll3_net),
+    is.finite(roll6_net),
+    is.finite(diff_lag1),
+    is.finite(neg_rate6),
+    is.finite(vol6)
+  )
+
+cutoff_date <- as.Date("2023-12-01")
+
+train_df <- model_df %>% filter(date <= cutoff_date)
+test_df  <- model_df %>% filter(date >  cutoff_date)
+```
+
+```{r}
+model_glm <- glm(
+  STOP_in_next_K ~ exposure + roll3_net + roll6_net + diff_lag1 + neg_rate6 + vol6,
+  data = train_df,
+  family = binomial
+)
+
+summary(model_glm)
+```
+
+```{r}
+test_df <- test_df %>%
+  mutate(
+    p_stop = predict(model_glm, newdata = test_df, type = "response"),
+    pred_stop = as.integer(p_stop >= 0.5)   # you can tune this threshold
+  )
+
+table(
+  actual = test_df$STOP_in_next_K,
+  predicted = test_df$pred_stop
+)
+
+precision <- with(test_df, sum(pred_stop == 1 & STOP_in_next_K == 1) / max(1, sum(pred_stop == 1)))
+recall    <- with(test_df, sum(pred_stop == 1 & STOP_in_next_K == 1) / max(1, sum(STOP_in_next_K == 1)))
+
+c(precision = precision, recall = recall)
+```
+
+```{r}
+ml_output <- test_df %>%
+  mutate(
+    p_stop = round(p_stop, 2),
+    decision = case_when(
+      p_stop >= stop_prob  ~ "STOP",
+      p_stop >= watch_prob ~ "WATCH",
+      TRUE                 ~ "OK"
+    )
+  ) %>%
+  select(
+    acno, name, date,
+    exposure, roll3_net,
+    p_stop, decision
+  )
+```
+
+```{r}
+head(ml_output)
+summary(ml_output$p_stop)
+table(ml_output$pred_stop)
+```
+
